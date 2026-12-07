@@ -193,7 +193,7 @@ func (p *probe) Run() {
 		}
 	}
 
-	var lastProbeStart time.Time
+	var lastProbeStart, lastSend time.Time
 
 	// Handle infinite probes (numProbes == 0)
 	probeCount := cfg.Count
@@ -361,6 +361,7 @@ func (p *probe) Run() {
 						}
 					}
 				}
+				lastSend = time.Now()
 				// Wait inter-TTL delay before sending the next TTL increment
 				// (a negative InterTTLDelay disables the delay)
 				delay := max(cfg.InterTTLDelay, 0) * time.Duration(ttl)
@@ -376,8 +377,10 @@ func (p *probe) Run() {
 			}
 		} else {
 			// Sleep for interProbeDelay if we haven't already spent that much time
-			// sending the probe.
-			if remaining := cfg.InterProbeDelay - time.Since(lastProbeStart); remaining > 0 {
+			// sending the probe, and give the last TTL sent its full timeout to
+			// reply before reporting the iteration as complete.
+			remaining := max(cfg.InterProbeDelay-time.Since(lastProbeStart), cfg.Timeout-time.Since(lastSend))
+			if remaining > 0 {
 				if p.sleepOrStop(remaining) {
 					return
 				}
