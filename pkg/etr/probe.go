@@ -193,8 +193,7 @@ func (p *probe) Run() {
 		}
 	}
 
-	var lastProbeStart time.Time
-	maxTTL := cfg.MaxTTL
+	var lastProbeStart, lastSend time.Time
 
 	// Handle infinite probes (numProbes == 0)
 	probeCount := cfg.Count
@@ -235,25 +234,16 @@ func (p *probe) Run() {
 		ttl := uint8(0)
 
 	TTLLoop:
-		for ttl < maxTTL {
+		for ttl < cfg.MaxTTL {
 			select {
 			case <-p.stop:
 				slog.Debug("Probe received stop signal during TTL loop", "probe_id", p.probeID)
 				return
 			case response := <-p.responseChan:
 				if response.ProbeNum == n%20 {
-					// Update maxTTL to original value if we got a TTL exceeded at current maxTTL
-					// This allows continuing probing if the path has changed.
-					if response.Flag == "TTL" && response.TTL == maxTTL {
-						maxTTL = cfg.MaxTTL
-					}
 					// Stop sending TTL increments if we've received a response from the
 					// final destination for this probe.
 					if response.Flag != "TTL" {
-						// Update maxTTL to the TTL of the received response
-						if response.TTL < maxTTL {
-							maxTTL = response.TTL
-						}
 						break TTLLoop
 					}
 				} else {
@@ -371,6 +361,7 @@ func (p *probe) Run() {
 						}
 					}
 				}
+				lastSend = time.Now()
 				// Wait inter-TTL delay before sending the next TTL increment
 				// (a negative InterTTLDelay disables the delay)
 				delay := max(cfg.InterTTLDelay, 0) * time.Duration(ttl)
@@ -386,8 +377,10 @@ func (p *probe) Run() {
 			}
 		} else {
 			// Sleep for interProbeDelay if we haven't already spent that much time
-			// sending the probe.
-			if remaining := cfg.InterProbeDelay - time.Since(lastProbeStart); remaining > 0 {
+			// sending the probe, and give the last TTL sent its full timeout to
+			// reply before reporting the iteration as complete.
+			remaining := max(cfg.InterProbeDelay-time.Since(lastProbeStart), cfg.Timeout-time.Since(lastSend))
+			if remaining > 0 {
 				if p.sleepOrStop(remaining) {
 					return
 				}

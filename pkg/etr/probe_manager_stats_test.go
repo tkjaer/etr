@@ -159,3 +159,44 @@ func TestReceivedStatsRecordReplyAndForwarding(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeRunOnlyHasThisIteration(t *testing.T) {
+	const dest = "192.0.2.50"
+	pm := newReplyTestProbeManager(dest)
+	sent := time.Now()
+
+	// Iteration 0 reaches the destination at TTL 2
+	for ttl, reply := range map[uint8]struct{ ip, flag string }{
+		1: {"198.51.100.1", "TTL"},
+		2: {dest, "SYN-ACK"},
+	} {
+		pm.updateSentStats(0, &probeEventDataSent{ProbeNum: 0, TTL: ttl, Timestamp: sent})
+		pm.updateReceivedStats(0, &probeEventDataReceived{
+			ProbeNum: 0, TTL: ttl, IP: reply.ip, Flag: reply.flag, Timestamp: sent,
+		})
+	}
+	pm.outputProbeRun(0, &probeEventDataIterationComplete{ProbeNum: 0, Timestamp: sent})
+	first := (<-pm.outputChan).run
+	if !first.ReachedDest {
+		t.Errorf("iteration 0: reached_dest = false, want true")
+	}
+
+	// Iteration 1 only hears back from TTL 1
+	pm.updateSentStats(0, &probeEventDataSent{ProbeNum: 1, TTL: 1, Timestamp: sent})
+	pm.updateSentStats(0, &probeEventDataSent{ProbeNum: 1, TTL: 2, Timestamp: sent})
+	pm.updateReceivedStats(0, &probeEventDataReceived{
+		ProbeNum: 1, TTL: 1, IP: "198.51.100.1", Flag: "TTL", Timestamp: sent,
+	})
+	pm.outputProbeRun(0, &probeEventDataIterationComplete{ProbeNum: 1, Timestamp: sent})
+	run := (<-pm.outputChan).run
+	if run.ReachedDest {
+		t.Errorf("iteration 1: reached_dest = true, want false")
+	}
+	if len(run.Hops) != 2 || !run.Hops[1].Timeout || run.Hops[1].IP != "" {
+		t.Errorf("iteration 1: TTL 2 should be a timeout, got hops %+v", run.Hops)
+	}
+	// A lost reply doesn't mean the path changed
+	if run.PathHash != first.PathHash {
+		t.Errorf("iteration 1: path hash = %s, want %s like iteration 0", run.PathHash, first.PathHash)
+	}
+}
