@@ -482,75 +482,57 @@ func (pm *probeManager) notifyOutput(probeID uint16, ttl uint8) {
 
 // Outputs the completed ProbeRun for a given probeID and iteration
 func (pm *probeManager) outputProbeRun(probeID uint16, data *probeEventDataIterationComplete) {
-	// Convert current ProbeStats to ProbeRun format for this iteration
 	pm.stats.Mutex.RLock()
-	probeStats, exists := pm.stats.Probes[probeID]
+	current, exists := pm.stats.CurrentRuns[probeID]
 	pm.stats.Mutex.RUnlock()
 
-	if !exists {
+	// Sent events carry the probe number modulo 20, like the probes themselves
+	if !exists || current.ProbeNum != data.ProbeNum%20 {
 		return
 	}
 
-	// Build temporary map of hops
-	hopsMap := make(map[uint8]*HopRun)
+	// Sort the hops by TTL, up to the first reply that isn't a time exceeded,
+	// as the probe stops sending there.
+	hopsSlice := make([]*HopRun, 0, len(current.Hops))
+	for ttl := uint8(1); ttl != 0; ttl++ {
+		hop, ok := current.Hops[ttl]
+		if !ok {
+			continue
+		}
+		// PTR and ASN lookups may have finished since the reply arrived
+		if hop.IP != "" && pm.probeConfig.ResolvePTR {
+			if ptr, found := pm.ptrManager.GetPTR(hop.IP); found && ptr != "" {
+				hop.PTR = ptr
+			}
+		}
+		if hop.IP != "" && pm.probeConfig.LookupASN {
+			if asn, found := pm.asnManager.GetASN(hop.IP); found && asn != "" {
+				hop.ASN = asn
+			}
+		}
+		hopsSlice = append(hopsSlice, hop)
+		if !hop.Timeout && hop.Reply != ReplyTimeExceeded {
+			break
+		}
+	}
 
+	// Hash the path with timeouts filled in by the last IP seen at that TTL,
+	// so a single lost reply is not mistaken for a path change.
+	ips := make([]string, 0, len(hopsSlice))
 	pm.stats.Mutex.RLock()
-	for ttl, hopStats := range probeStats.Hops {
-		if hopStats.CurrentIP != "" {
-			// Find the IP stats for this hop. Reconstructed runs are built after the
-			// loop completes, so we reuse the iteration-complete timestamp instead of
-			// the original per-hop receive time; good enough for display/export, but
-			// not the precise wire timestamp. TTL, loss, and RTT stats remain accurate.
-			ipStats, ok := hopStats.IPs[hopStats.CurrentIP]
-			if ok {
-				// Get the latest PTR from the manager
-				ptrValue := ipStats.PTR
-				asnValue := ipStats.ASN
-				if pm.probeConfig.ResolvePTR {
-					if ptr, found := pm.ptrManager.GetPTR(hopStats.CurrentIP); found && ptr != "" {
-						ptrValue = ptr
-					}
-				}
-				if pm.probeConfig.LookupASN {
-					if asn, found := pm.asnManager.GetASN(hopStats.CurrentIP); found && asn != "" {
-						asnValue = asn
-					}
-				}
-				hopsMap[ttl] = &HopRun{
-					TTL:       ttl,
-					IP:        hopStats.CurrentIP,
-					RTT:       ipStats.Last,
-					Timeout:   false,
-					PTR:       ptrValue,
-					ASN:       asnValue,
-					Reply:     ipStats.Reply,
-					Forwarded: ipStats.Forwarded,
-					RecvTime:  data.Timestamp, // Approximate
-				}
+	for _, hop := range hopsSlice {
+		ip := hop.IP
+		if hop.Timeout {
+			if hopStats, ok := pm.stats.Probes[probeID].Hops[hop.TTL]; ok {
+				ip = hopStats.CurrentIP
 			}
-		} else if hopStats.Lost > 0 {
-			// This hop timed out
-			hopsMap[ttl] = &HopRun{
-				TTL:     ttl,
-				IP:      "",
-				RTT:     0,
-				Timeout: true,
-				PTR:     "",
-			}
+		}
+		if ip != "" {
+			ips = append(ips, ip)
 		}
 	}
 	pm.stats.Mutex.RUnlock()
-
-	// Convert map to sorted slice
-	hopsSlice := make([]*HopRun, 0, len(hopsMap))
-	for ttl := uint8(1); ttl != 0; ttl++ {
-		if hop, ok := hopsMap[ttl]; ok {
-			hopsSlice = append(hopsSlice, hop)
-		}
-	}
-
-	// Calculate path hash using the configured algorithm
-	pathHash := CalculatePathHashFromHops(hopsSlice, string(pm.probeConfig.HashAlgorithm))
+	pathHash := calculatePathHash(ips, string(pm.probeConfig.HashAlgorithm))
 
 	// Determine protocol name
 	protocol := "TCP"
